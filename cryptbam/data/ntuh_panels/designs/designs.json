@@ -1,0 +1,83 @@
+{
+ "gene": {
+  "intervals": 3663,
+  "bases": 343634652,
+  "missing_in_gtf": [],
+  "unit": "gene"
+ },
+ "exon_mane_20": {
+  "intervals": 57382,
+  "bases": 18928164,
+  "missing_in_gtf": [],
+  "unit": "exon",
+  "transcripts": "mane",
+  "flank5": 20,
+  "flank3": 20
+ },
+ "cds_mane_20": {
+  "intervals": 55632,
+  "bases": 11414716,
+  "missing_in_gtf": [],
+  "unit": "cds",
+  "transcripts": "mane",
+  "flank5": 20,
+  "flank3": 20
+ },
+ "cds_mane_50_20": {
+  "intervals": 55590,
+  "bases": 13083598,
+  "missing_in_gtf": [],
+  "unit": "cds",
+  "transcripts": "mane",
+  "flank5": 50,
+  "flank3": 20
+ },
+ "cds_mane_10": {
+  "intervals": 55632,
+  "bases": 10302076,
+  "missing_in_gtf": [],
+  "unit": "cds",
+  "transcripts": "mane",
+  "flank5": 10,
+  "flank3": 10
+ },
+ "cds_all_20": {
+  "intervals": 58435,
+  "bases": 11944808,
+  "missing_in_gtf": [],
+  "unit": "cds",
+  "transcripts": "basic",
+  "flank5": 20,
+  "flank3": 20
+ },
+ "cds_mane_20_promoter": {
+  "intervals": 59096,
+  "bases": 15074492,
+  "missing_in_gtf": [],
+  "unit": "cds",
+  "transcripts": "mane",
+  "flank5": 20,
+  "flank3": 20,
+  "upstream": 1000
+ },
+ "cds_mane_20_gap1k": {
+  "intervals": 33971,
+  "bases": 19616637,
+  "missing_in_gtf": [],
+  "unit": "cds",
+  "transcripts": "mane",
+  "flank5": 20,
+  "flank3": 20,
+  "merge_gap": 1000
+ },
+ "cds_mane_20_gap5k": {
+  "intervals": 13044,
+  "bases": 68795783,
+  "missing_in_gtf": [],
+  "unit": "cds",
+  "transcripts": "mane",
+  "flank5": 20,
+  "flank3": 20,
+  "merge_gap": 5000
+ }
+}

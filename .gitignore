@@ -9,6 +9,36 @@
 cryptbam/data/*
 !cryptbam/data/policy.json
 !cryptbam/data/beds/
+# NTUH panel lists (scripts/ntuh_panels.py); the raw NTUH pages are not redistributed
+!cryptbam/data/ntuh_panels/
+cryptbam/data/ntuh_panels/raw/
+# only the cds_mane_20 and gene designs are used by current tests; the rest are regenerable
+# with scripts/ntuh_exon_beds.py + GENCODE v43
+cryptbam/data/ntuh_panels/designs/cds_all_20/
+cryptbam/data/ntuh_panels/designs/cds_mane_10/
+cryptbam/data/ntuh_panels/designs/cds_mane_50_20/
+cryptbam/data/ntuh_panels/designs/exon_mane_20/
+cryptbam/data/ntuh_panels/designs/cds_mane_20_gap1k/
+cryptbam/data/ntuh_panels/designs/cds_mane_20_gap5k/
+cryptbam/data/ntuh_panels/designs/cds_mane_20_promoter/
+cryptbam/data/ntuh_panels/designs/design_cost.json
+# of the 61 NTUH panels, current tests use only the 4 WES 000X0262 suites; the other 57 BEDs stay local
+cryptbam/data/ntuh_panels/beds/*.bed
+cryptbam/data/ntuh_panels/designs/cds_mane_20/*.bed
+cryptbam/data/ntuh_panels/designs/gene/*.bed
+!cryptbam/data/ntuh_panels/**/wes_pediatric_cv.bed
+!cryptbam/data/ntuh_panels/**/wes_hypokalemia_renal_disease.bed
+!cryptbam/data/ntuh_panels/**/wes_hereditary_cancer.bed
+!cryptbam/data/ntuh_panels/**/wes_acmg_sf_v3_2.bed
+# the 61-panel policy (scripts/ntuh_test.py, real_bench.py --policy ntuh) is not used by current tests
+cryptbam/data/ntuh_panels/policy.json
+# GENCODE annotation (1.5 GB, re-downloadable)
+gencode.v43.annotation.gtf
+# expanded disease gene sets (scripts/disease_gene_sets.py) and the 7-gene-set simulation policy;
+# the raw ClinVar / ClinGen / PanelApp downloads are re-downloadable, not kept
+!cryptbam/data/disease_genes/
+cryptbam/data/disease_genes/raw/
+!cryptbam/data/sim_ntuh/
 
 # real-data demo inputs: downloaded by cryptbam/scripts/fetch_demo_data.sh
 cryptbam/demo/data/
@@ -22,3 +52,12 @@ __pycache__/
 .swp
 *.swp
 .claude/
+
+# video / animation generation (scripts and rendered output are kept locally only)
+cryptbam/scripts/make_animation.py
+cryptbam/scripts/make_videos.py
+cryptbam/scripts/video_data.py
+docs/animation/
+
+# superseded test results (early 3-gene-set benchmark, v1 61-panel round, pre-fix performance, old reports): kept locally only
+docs/archive/

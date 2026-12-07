@@ -1,0 +1,41 @@
+{
+ "breast_cancer": {
+  "gene": {
+   "intervals": 29,
+   "gene_bases": 2562332,
+   "missing": []
+  },
+  "cds_mane_20": {
+   "intervals": 415,
+   "gene_bases": 90691,
+   "missing": []
+  },
+  "genes": 29
+ },
+ "ovarian_cancer": {
+  "gene": {
+   "intervals": 21,
+   "gene_bases": 4133664,
+   "missing": []
+  },
+  "cds_mane_20": {
+   "intervals": 381,
+   "gene_bases": 84231,
+   "missing": []
+  },
+  "genes": 21
+ },
+ "a-thalassemia": {
+  "gene": {
+   "intervals": 5,
+   "gene_bases": 294808,
+   "missing": []
+  },
+  "cds_mane_20": {
+   "intervals": 45,
+   "gene_bases": 10514,
+   "missing": []
+  },
+  "genes": 4
+ }
+}
