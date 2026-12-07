@@ -2,7 +2,7 @@
 
 一個 `.bam` 會產生一個 `.bam.c4gh`。每個基因區間用不同的 data key 加密，data key 再用各分析人員的 public key 包進 header。
 分析人員解密後，得到的是**只含自己區間**的合法 BAM，可以直接用 samtools / bcftools。
-真實深度另外存成 `.depth.bdg.c4gh`，用另一組 key 加密。官方 `crypt4gh decrypt` 解出的位元組與本工具完全相同。
+真實深度另外存成 `.depth.c4gh`（固定寬度二進位：gene set 每位置、背景每 100 bp），用另一組 key 加密；`decrypt --out x.bdg` 或 `x.bw` 會轉成 bedGraph／bigWig。官方 `crypt4gh decrypt` 解出的位元組與本工具完全相同。
 
 ## 使用
 
@@ -53,18 +53,11 @@ bash scripts/igv_prep.sh            # 產生 IGV batch 檔與 igv.js 頁面用�
 
 同一段同時屬於多個 gene set、設定又不同時，採**最保守**的設定：取最小的非 0 K、任一方要求 quantize 就 quantize、soft clip 必須所有 gene set 都設 `inside` 才保留。
 
-## 結果（模擬 30×；全部 gene set 用同一設定）
+## 測試結果
 
-| 設定 | 檔案 MB | 區外序列洩漏 | 深度→CNV AUROC | 等位比例→CNV AUROC | 變異 recall | 官方 CLI 相同 | samtools OK |
-|---|---|---|---|---|---|---|---|
-| raw (0) | 10.30 | 0% | 0.959 | 0.950 | 99.4% | ✓ | ✓ |
-| K=5 | 5.90 | 0% | 0.494 | 0.642 | 99.4% | ✓ | ✓ |
-| K=10 | 5.97 | 0% | 0.494 | 0.864 | 99.4% | ✓ | ✓ |
-| K=20 | 6.17 | 0% | 0.494 | 0.942 | 99.4% | ✓ | ✓ |
-| K=30 | 6.49 | 0% | 0.494 | 0.925 | 99.4% | ✓ | ✓ |
-| K=10 + quantize | 5.97 | 0% | 0.494 | 0.500 | 99.4% | ✓ | ✓ |
+目前版本的測試結果（資料、執行方式、計算方法、結果）見 [../docs/results_current.md](../docs/results_current.md)。
 
-AUROC 0.5 代表攻擊者只能亂猜。只要開了縮放，深度就不再洩漏 CNV。K 越大，等位基因比例越精細：對腫瘤低 VAF 變異越有用，但從等位比例推 CNV 也越準。這就是要讓使用者自己取捨的地方。
+K 的取捨：只要開了縮放，深度就不再洩漏 CNV；K 越大，等位基因比例越精細，對腫瘤低 VAF 變異越有用，但從等位比例推 CNV 也越準。目前所有測試都用 K=10。
 
 ## 設計重點（review 指南）
 
@@ -87,7 +80,7 @@ AUROC 0.5 代表攻擊者只能亂猜。只要開了縮放，深度就不再洩�
 1. 官方 crypt4gh ≤1.8.6 有 bug：要跳過的長度剛好是 64 KiB 的倍數時，會去解密被跳過的最後一段而失敗。我們在每個 run 開頭放 1 個所有人都會跳過的 byte 來繞過。
 2. htslib 要求 BGZF 的 XLEN 等於 6，padding 不能放在 gzip EXTRA 欄位，否則 index 查詢會壞掉。改成用只含空 deflate block 的 BGZF block 補齊。
 3. **檔案大小仍會洩漏**：讀者從 edit list 算得出別人 run 的大小。raw 和 `_background` 的大小跟深度成正比；有縮放的區間，大小只跟長度有關。
-4. 縮放後，等位基因比例仍會洩漏 CNV（見上表）。`quantize_af` 可以藏住，但無法分析腫瘤的低 VAF 變異。
+4. 縮放後，等位基因比例仍會洩漏 CNV（真實 reads 半模擬：AUROC 0.792，原始 0.818）。`quantize_af` 可以藏住，但無法分析腫瘤的低 VAF 變異。
 5. 0× 的位置會輸出 N：深度看不出來，但一整段 N 本身就透露「沒資料」。填參考序列會捏造假結果，所以不採用。
 6. 切割後 read pair 變成 single-end，SV / 斷點證據會消失。需要看斷點或重複序列擴增的區間，請用 `depth: 0` 加 `softclip: inside`。
 7. `.bai` 索引不可明文發佈，它會透露每段的資料量；讀者應在解密後自行建立。
