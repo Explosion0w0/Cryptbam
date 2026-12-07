@@ -4,8 +4,10 @@ Empty BGZF blocks are legal anywhere, so any subset of padded runs still
 concatenates into a valid BAM. htslib requires XLEN == 6, so the padding lives
 inside the deflate stream (empty stored / fixed-Huffman blocks), not in EXTRA.
 """
+import os
 import struct
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
 _TAIL = {2: "0300", 3: "020c00", 4: "02083000", 5: "010000ffff", 6: "02040000ffff"}  # inflate to b""
@@ -19,13 +21,24 @@ def _block(cdata, payload=b""):
             + struct.pack("<II", zlib.crc32(payload), len(payload)))
 
 
+def _one(chunk):
+    c = zlib.compressobj(6, zlib.DEFLATED, -15)
+    return _block(c.compress(chunk) + c.flush(), chunk)
+
+
+_POOL = None
+
+
 def compress(data):
-    out = []
-    for i in range(0, len(data), 0xff00):
-        c = zlib.compressobj(6, zlib.DEFLATED, -15)
-        chunk = data[i:i + 0xff00]
-        out.append(_block(c.compress(chunk) + c.flush(), chunk))
-    return b"".join(out)
+    """BGZF blocks of 0xff00 input bytes each (so compressing a prefix that is a whole number
+    of blocks, then the rest, gives the same bytes). zlib releases the GIL: large inputs use threads."""
+    global _POOL
+    chunks = [data[i:i + 0xff00] for i in range(0, len(data), 0xff00)]
+    if len(chunks) < 8:
+        return b"".join(map(_one, chunks))
+    if _POOL is None:
+        _POOL = ThreadPoolExecutor(min(8, os.cpu_count() or 1))
+    return b"".join(_POOL.map(_one, chunks))
 
 
 def padding(n):

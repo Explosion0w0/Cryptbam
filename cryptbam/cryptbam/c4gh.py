@@ -13,6 +13,7 @@ reference `crypt4gh` CLI.
 import base64
 import hashlib
 import os
+import shutil
 import struct
 
 from cryptography.exceptions import InvalidTag
@@ -92,13 +93,18 @@ def edit_list(runs, readable):
     Every run starts with 1 junk byte that everybody skips: the reference
     crypt4gh (<=1.8.6) wrongly decrypts the last segment of a skip whose length
     is an exact multiple of 64 KiB, so a skip must end inside a readable segment."""
+    return _edit_lengths(((kid, len(data)) for kid, data in runs), readable)
+
+
+def _edit_lengths(layout, readable):
+    """Same as edit_list from run lengths only: layout = [(key_id, n_bytes)]."""
     out, skip = [], 0
-    for kid, data in runs:
+    for kid, length in layout:
         if kid in readable:
-            out += [skip + 1, len(data) - 1]
+            out += [skip + 1, length - 1]
             skip = 0
         else:
-            skip += len(data)
+            skip += length
     assert skip == 0, "last run must be readable by everyone"
     return out
 
@@ -106,20 +112,93 @@ def edit_list(runs, readable):
 def write(f, runs, keys, recipients):
     """runs: [(key_id, bytes)], each a multiple of SEG except the last.
     keys: key_id -> 32 bytes. recipients: [(public_key, set_of_key_ids)]."""
+    layout = [(kid, len(data)) for kid, data in runs]
+    packets = write_header(f, layout, keys, recipients)
+    for kid, data in runs:
+        write_run(f, data, keys[kid])
+    return {"header_packets": packets, "segments": sum(-(-n // SEG) for _, n in layout)}
+
+
+def write_header(f, layout, keys, recipients):
+    """Header for runs of known lengths; returns the number of packets."""
     wsk = X25519PrivateKey.generate()          # ephemeral writer key
     packets = []
     for pk, kids in recipients:
         packets += [seal_packet(struct.pack("<II", 0, 0) + keys[k], wsk, pk) for k in sorted(kids)]
-        el = edit_list(runs, kids)
+        el = _edit_lengths(layout, kids)
         payload = struct.pack(f"<II{len(el)}Q", 1, len(el), *el)
         packets.append(seal_packet(payload, wsk, pk))
     f.write(b"crypt4gh" + struct.pack("<II", 1, len(packets)) + b"".join(packets))
-    for kid, data in runs:
-        aead = ChaCha20Poly1305(keys[kid])
-        for i in range(0, len(data), SEG):
-            nonce = os.urandom(12)
-            f.write(nonce + aead.encrypt(nonce, data[i:i + SEG], None))
-    return {"header_packets": len(packets), "segments": sum(-(-len(d) // SEG) for _, d in runs)}
+    return len(packets)
+
+
+def _seal_segment(aead, chunk):
+    nonce = os.urandom(12)
+    return nonce + aead.encrypt(nonce, chunk, None)
+
+
+def write_run(f, data, key):
+    aead = ChaCha20Poly1305(key)
+    for i in range(0, len(data), SEG):
+        f.write(_seal_segment(aead, data[i:i + SEG]))
+
+
+class RunWriter:
+    """Encrypt runs as they are produced into `body` (a temporary file); only
+    (key_id, length) stays in memory. The header is written last, by finish().
+
+        w = RunWriter(body, key_ids)
+        w.begin(kid); w.write(b"..."); ...; w.end(filler, min_gap)   # padded run
+        w.begin(PUBLIC); w.write(eof); w.end(None)                     # last, unpadded run
+        w.finish(out_file, recipients)
+    A padded run is 1 junk byte + content + filler(n), n >= min_gap (or 0), total a
+    multiple of SEG: the same bytes as bgzf.pad_run(content, SEG, filler, min_gap)."""
+
+    def __init__(self, body, key_ids):
+        self.body = body
+        self.keys = {k: os.urandom(32) for k in key_ids}
+        self.layout = []
+        self._kid = None
+
+    def begin(self, kid):
+        assert self._kid is None, "previous run not ended"
+        self._kid, self._aead, self._buf, self._n = kid, ChaCha20Poly1305(self.keys[kid]), bytearray(b"\0"), 1
+
+    def write(self, data):
+        self._buf += data
+        self._n += len(data)
+        if len(self._buf) >= SEG:
+            cut = len(self._buf) // SEG * SEG
+            for i in range(0, cut, SEG):
+                self.body.write(_seal_segment(self._aead, bytes(self._buf[i:i + SEG])))
+            del self._buf[:cut]
+
+    def end(self, filler, min_gap=28):
+        if filler is not None:
+            n = -(-self._n // SEG) * SEG
+            while 0 < n - self._n < min_gap:
+                n += SEG
+            self.write(filler(n - self._n))
+            assert not self._buf
+        elif self._buf:
+            self.body.write(_seal_segment(self._aead, bytes(self._buf)))
+        self.layout.append((self._kid, self._n))
+        self._kid = None
+        return self.layout[-1][1]
+
+    def add(self, kid, content, filler, min_gap=28):
+        self.begin(kid)
+        self.write(content)
+        return self.end(filler, min_gap)
+
+    def finish(self, out, recipients):
+        """Write header + body to `out`; returns write()'s statistics."""
+        assert self._kid is None, "run not ended"
+        packets = write_header(out, self.layout, self.keys, recipients)
+        self.body.flush()
+        self.body.seek(0)
+        shutil.copyfileobj(self.body, out, length=1 << 20)
+        return {"header_packets": packets, "segments": sum(-(-n // SEG) for _, n in self.layout)}
 
 
 # ---- reader -----------------------------------------------------------------
@@ -159,11 +238,32 @@ def decrypt(f, out, sk_raw, use_edit_list=True):
     elif len(edits) % 2:
         keep.append((pos, float("inf")))
     st = {"decrypted": 0, "skipped": 0, "failed": 0}
-    i = 0
-    while cseg := f.read(CSEG):
+    # keep is sorted and disjoint: walk it with a cursor, and on a seekable file jump
+    # straight over segments that no keep range touches (they are counted as skipped).
+    i = cursor = 0
+    n_seg = None
+    if use_edit_list and edits and getattr(f, "seekable", lambda: False)():
+        body = f.tell()
+        n_seg = -(-(f.seek(0, os.SEEK_END) - body) // CSEG)
+        f.seek(body)
+    while True:
+        while cursor < len(keep) and keep[cursor][1] <= i * SEG:
+            cursor += 1
+        if n_seg is not None:
+            nxt = min(n_seg, keep[cursor][0] // SEG) if cursor < len(keep) else n_seg
+            if nxt > i:
+                st["skipped"] += nxt - i
+                i = nxt
+                f.seek(body + i * CSEG)
+        cseg = f.read(CSEG)
+        if not cseg:
+            break
         a, b = i * SEG, i * SEG + len(cseg) - 28
         i += 1
-        want = [(max(s, a) - a, min(e, b) - a) for s, e in keep if s < b and e > a]
+        want, j = [], cursor
+        while j < len(keep) and keep[j][0] < b:
+            want.append((max(keep[j][0], a) - a, min(keep[j][1], b) - a))
+            j += 1
         if not want:
             st["skipped"] += 1
             continue

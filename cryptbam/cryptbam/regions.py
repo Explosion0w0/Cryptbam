@@ -45,10 +45,15 @@ def build_atoms(beds, contigs, warn=print):
         cuts = sorted({0, length, *(p for p, _, _ in ev[c])})
         evs, i, cnt = sorted(ev[c]), 0, {}
         for a, b in zip(cuts, cuts[1:]):
-            while i < len(evs) and evs[i][0] == a:
-                cnt[evs[i][1]] = cnt.get(evs[i][1], 0) + evs[i][2]
+            while i < len(evs) and evs[i][0] == a:   # cnt holds only gene sets covering [a, b)
+                _, gs, delta = evs[i]
+                n = cnt.get(gs, 0) + delta
+                if n:
+                    cnt[gs] = n
+                else:
+                    del cnt[gs]
                 i += 1
-            lab = frozenset(g for g, n in cnt.items() if n > 0)
+            lab = frozenset(cnt)
             if atoms and atoms[-1].contig == c and atoms[-1].labels == lab:
                 atoms[-1] = Atom(c, atoms[-1].start, b, lab)
             else:
