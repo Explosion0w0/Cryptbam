@@ -26,7 +26,7 @@ from sklearn.metrics import roc_auc_score
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from cryptbam import c4gh                                     # noqa: E402
+from cryptbam import c4gh, depthfmt                                     # noqa: E402
 from cryptbam.pipeline import encrypt, load_policy             # noqa: E402
 from cryptbam.regions import build_atoms, readable             # noqa: E402
 
@@ -52,6 +52,9 @@ def dec(path, sk, out):
         return None
     if out.endswith(".bam"):
         pysam.index(out)
+    elif depthfmt.is_depth(out):
+        depthfmt.to_bedgraph(out, out + ".tmp")
+        os.replace(out + ".tmp", out)
     return out
 
 
@@ -100,7 +103,7 @@ def bdg_depth(path, sp):
             s0, e0 = sp[f[0]]
             a, b = max(int(f[1]), s0), min(int(f[2]), e0)
             if b > a:
-                d[f[0]][a - s0:b - s0] = int(f[3])
+                d[f[0]][a - s0:b - s0] = float(f[3])
     return d
 
 
@@ -188,10 +191,10 @@ def build_views(bam, pol, keys, od, std_for="breast_analyst"):
         views["standard"][n] = f"{od}/standard.dec.bam"   # every insider gets the whole file
         t = time.time(); views["cryptbam"][n] = dec(f"{od}/cb.bam.c4gh", f"{keys}/{n}.sec", f"{od}/{n}.bam")
         perf[f"cb_decrypt_{n}_s"] = time.time() - t
-        bdgs["cryptbam"][n] = dec(f"{od}/cb.depth.bdg.c4gh", f"{keys}/{n}.sec", f"{od}/{n}.bdg")
+        bdgs["cryptbam"][n] = dec(f"{od}/cb.depth.c4gh", f"{keys}/{n}.sec", f"{od}/{n}.bdg")
     perf.update(std_MB=os.path.getsize(f"{od}/standard.c4gh") / 1e6,
                 cb_reads_MB=os.path.getsize(f"{od}/cb.bam.c4gh") / 1e6,
-                cb_depth_MB=os.path.getsize(f"{od}/cb.depth.bdg.c4gh") / 1e6,
+                cb_depth_MB=os.path.getsize(f"{od}/cb.depth.c4gh") / 1e6,
                 std_packets=header_packets(f"{od}/standard.c4gh"), cb_packets=header_packets(f"{od}/cb.bam.c4gh"),
                 outsider_std=dec(f"{od}/standard.c4gh", f"{keys}/outsider.sec", f"{od}/x") is None,
                 outsider_cb=dec(f"{od}/cb.bam.c4gh", f"{keys}/outsider.sec", f"{od}/x") is None)
@@ -311,7 +314,7 @@ def part_c(R):
         encrypt(b, pol, f"{od}/cb", log=quiet)
         s = {"chr16": (130000, 210000)}
         thal = dec(f"{od}/cb.bam.c4gh", f"{demo}/keys/thal_analyst.sec", f"{od}/thal.bam")
-        cnv = dec(f"{od}/cb.depth.bdg.c4gh", f"{demo}/keys/cnv_analyst.sec", f"{od}/cnv.bdg")
+        cnv = dec(f"{od}/cb.depth.c4gh", f"{demo}/keys/cnv_analyst.sec", f"{od}/cnv.bdg")
         r = lambda d: rnd(ratio(d, s, "chr16", 165000, 185000, 140000, 200000))  # noqa: E731
         car.append({"sample": name, "plain": r(depth(b, s)), "standard": r(depth(b, s)),
                     "cryptbam_thal": r(depth(thal, s)), "cryptbam_cnv_analyst": r(bdg_depth(cnv, s))})

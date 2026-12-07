@@ -17,6 +17,6 @@ for n in breast_analyst ovarian_analyst thal_analyst owner; do
   samtools index out/demo/$n.bam
   echo "$n: $(samtools view -c out/demo/$n.bam) reads"
 done
-python3 -m cryptbam decrypt --sk data/keys/cnv_analyst.sec --in out/demo/sample.depth.bdg.c4gh \
+python3 -m cryptbam decrypt --sk data/keys/cnv_analyst.sec --in out/demo/sample.depth.c4gh \
         --out out/demo/cnv_analyst.depth.bdg
 python3 scripts/compare.py      # plain BAM vs standard Crypt4GH vs cryptbam

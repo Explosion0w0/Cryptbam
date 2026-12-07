@@ -66,9 +66,9 @@ run "python3 -m cryptbam inspect --sk $D/keys/thal_analyst.sec --in $C4    # aud
 step "7. Coverage: reads have flat depth; true depth is a separate encrypted bedGraph"
 run "samtools depth -a -r $BRCA1 $BAM | awk '{s+=\$3}END{printf \"plain BAM   BRCA1 mean depth %.1f\\n\", s/NR}'"
 run "samtools depth -a -r $BRCA1 $O/breast_analyst.bam | awk '{s+=\$3}END{printf \"breast view BRCA1 mean depth %.1f\\n\", s/NR}'"
-run "python3 -m cryptbam decrypt --sk $D/keys/cnv_analyst.sec --in $O/NA12878.depth.bdg.c4gh --out $O/cnv_analyst.bdg"
+run "python3 -m cryptbam decrypt --sk $D/keys/cnv_analyst.sec --in $O/NA12878.depth.c4gh --out $O/cnv_analyst.bdg"
 run "grep -v '^#' $O/cnv_analyst.bdg | cut -f1 | uniq -c    # only the three gene sets, no background"
-run "python3 -m cryptbam decrypt --sk $D/keys/breast_analyst.sec --in $O/NA12878.depth.bdg.c4gh --out /dev/null || true"
+run "python3 -m cryptbam decrypt --sk $D/keys/breast_analyst.sec --in $O/NA12878.depth.c4gh --out /dev/null || true"
 
 step "8. Utility: variant calling in BRCA1, plain BAM vs breast analyst's view (K=10)"
 call() { bcftools mpileup -f $D/data/ref.fa.gz -r $BRCA1 "$1" 2>/dev/null | bcftools call -mv 2>/dev/null |
@@ -81,7 +81,7 @@ step "9. Coverage protection: alpha-thalassemia carrier (HG00684) vs normal (NA1
 # HG00684 carries a heterozygous --SEA deletion (~20 kb, HBA1/HBA2). Same policy, same keys.
 python3 -m cryptbam encrypt --bam $D/data/HG00684.alpha.bam --policy $D/policy.json --out $O/HG00684 > /dev/null
 python3 -m cryptbam decrypt --sk $D/keys/thal_analyst.sec --in $O/HG00684.bam.c4gh --out $O/HG00684.thal_analyst.bam 2>/dev/null
-python3 -m cryptbam decrypt --sk $D/keys/cnv_analyst.sec --in $O/HG00684.depth.bdg.c4gh --out $O/HG00684.cnv_analyst.bdg 2>/dev/null
+python3 -m cryptbam decrypt --sk $D/keys/cnv_analyst.sec --in $O/HG00684.depth.c4gh --out $O/HG00684.cnv_analyst.bdg 2>/dev/null
 samtools index $O/HG00684.thal_analyst.bam
 echo "thal_analyst may read the alpha-globin reads (e.g. point mutations) but has no coverage key:"
 echo "can it tell who is a carrier from the reads alone?"
@@ -90,4 +90,4 @@ run "python3 scripts/depth_bins.py $ALPHA 5000 $ADEL \
   'HG00684 thal=$O/HG00684.thal_analyst.bam' 'NA12878 thal=$O/thal_analyst.bam'"
 echo "cnv_analyst holds the coverage key: the true depth shows the deletion"
 run "python3 scripts/depth_bins.py $ALPHA 5000 $ADEL 'HG00684 cnv.bdg=$O/HG00684.cnv_analyst.bdg' 'NA12878 cnv.bdg=$O/cnv_analyst.bdg'"
-run "python3 -m cryptbam decrypt --sk $D/keys/thal_analyst.sec --in $O/HG00684.depth.bdg.c4gh --out /dev/null || true"
+run "python3 -m cryptbam decrypt --sk $D/keys/thal_analyst.sec --in $O/HG00684.depth.c4gh --out /dev/null || true"

@@ -43,7 +43,7 @@ PAUSE=1 bash scripts/demo_real.sh      # 每一步停下來等 Enter，適合現
 | 1. 正常 SAM | SAM → BAM → SAM，`diff` 比對 reads | 2000 條完全相同；`samtools flagstat` 正常 |
 | 2. 不加密 | 任何拿到檔案的人 | 全部可讀；α-globin 區有 16,619 條 reads；`@PG CL` 暴露分析主機路徑 |
 | 3. 一般 Crypt4GH | 官方 `crypt4gh encrypt`，一把 key | outsider 被擋；但 breast_analyst 解開後 α-globin 16,619 條全都看得到（全有或全無） |
-| 4. cryptbam 加密 | 依 3 個 BED 切成 13 段、4 種類別 + background | 一個 `.bam.c4gh`（1.6 MB）＋一個 `.depth.bdg.c4gh`（3.6 MB） |
+| 4. cryptbam 加密 | 依 3 個 BED 切成 13 段、4 種類別 + background | 一個 `.bam.c4gh`（1.6 MB）＋一個 `.depth.c4gh`（舊版文字 bedGraph 格式時 3.6 MB；現為固定寬度二進位，解密時可轉 bedGraph／bigWig） |
 | 5a. 正確金鑰 | breast_analyst 解密 | 只解自己的段、其餘跳過；官方 crypt4gh 解出的位元組相同；BRCA1 有 5,414 條、α-globin 0 條 |
 | 5b. 錯誤金鑰 | outsider 解密 | 本工具與官方工具都拒絕：`no data key ... addressed to this private key` |
 | 5c. 竄改 | 改最後一段的 1 個 byte | `segment 24: authentication failed` |
