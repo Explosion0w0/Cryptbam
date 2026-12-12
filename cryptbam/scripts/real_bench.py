@@ -9,6 +9,8 @@
   R5  CNV AUROC    semi-simulated: real NA12878 reads with in-silico haplotype deletions / duplications
                    of whole CDS exons (parameters recorded in the output).
   R6  size         semi-simulated: N subsampled copies of the same real reads, half with a BRCA1 deletion.
+  R7  mask         semi-simulated: homozygous (+ het) exon deletions; can the analyst locate where the patient has
+                   no data (N / no reads)? Precision / recall per position and per exon; sizes for outsiders.
 
   --policy ntuh61  every NTUH panel = one analyst (61 panels); BAM WORK/NA12878.ntuh.bam, universe union.bed
   --policy sim7    the 7 gene sets of data/sim_ntuh/policy.json (4 NTUH WES panels + expanded breast /
@@ -375,6 +377,8 @@ def make_cnv_sample(src, out, cnvs, snps, frac, seed):
             if cnv is None:
                 o.write(r)
                 continue
+            if cnv == "hom":                       # homozygous deletion: both haplotypes gone
+                continue
             if q not in hap:
                 h = None
                 seq = r.query_sequence or ""
@@ -395,6 +399,13 @@ def make_cnv_sample(src, out, cnvs, snps, frac, seed):
                 o.write(r)
     sh(f"samtools sort -@4 -o {out} {tmp} && samtools index {out} && rm {tmp}")
     return out
+
+
+def no_base(bam, c, s, e):
+    """Per position in [s, e): True where no primary read shows an A/C/G/T (no reads, or only N)."""
+    cov = bam.count_coverage(c, s, e, quality_threshold=0,
+                             read_callback=lambda r: not (r.is_unmapped or r.is_secondary or r.is_supplementary))
+    return np.sum(np.array(cov), axis=0) == 0
 
 
 def exon_depth(bam, exons, bed):
@@ -485,6 +496,100 @@ def r5(W, bam, design, R, panel="wes_hereditary_cancer", rounds=5, n_del=40, n_d
                                     for k, v in pts.items()}}
 
 
+# ---- R7: mask detection (semi-simulated) ------------------------------------------
+def r7(W, bam, design, R, panel="wes_hereditary_cancer", rounds=5, n_hom=20, n_het=20, frac=0.95, thr=0.5):
+    """Mask positions are public (the policy); the secret is where THIS patient has no data.
+    The analyst of `panel` decrypts and predicts 'masked' = no A/C/G/T base (no reads or N only).
+    Truth: positions where the unmodified-by-cryptbam sample has no A/C/G/T base; exon level: homozygous
+    deletions. Het deletions are added as distractors. Outsider / other analyst: sizes only."""
+    od = f"{W}/r7{MODE['sfx']}"
+    K = f"{W}/keys{MODE['sfx']}"
+    os.makedirs(od, exist_ok=True)
+    pol = policy(design, panels=[panel], kd=K)
+    who = analyst(pol, panel)
+    other = analyst(pol, "tsc" if MODE["policy"] == "ntuh61" else "wes_pediatric_cv")
+    exons = [x for x in merged(list(read_bed(pol["gene_sets"][panel]["bed"]))) if x[2] - x[1] >= 60]
+    bed = write_bed(exons, f"{od}/exons.bed")
+    genes = merged([t for t in read_bed(f"{D}/beds/{panel}.bed")])
+    genes_bed = write_bed(genes, f"{od}/genes.bed")
+    pol["scope"] = genes_bed                             # the sample only has reads over these genes
+    sub = f"{W}/r5/sub.bam"
+    if not os.path.exists(sub + ".bai"):
+        os.makedirs(f"{W}/r5", exist_ok=True)
+        sh(f"samtools view -b -M -L {genes_bed} -o {sub} {bam} && samtools index {sub}")
+    ref_d = exon_depth(sub, exons, bed)
+    elig = [j for j, d in enumerate(ref_d) if d >= 5]
+    snps = het_snps(W, [exons[j] for j in elig])
+    pos = {"cryptbam": [0, 0, 0], "plain": [0, 0, 0]}  # TP, FP, FN against truth = sample has no base
+    ex = {k: ([], []) for k in ("plain", "cryptbam")}   # exon level: (label hom, score = fraction without base)
+    het_flag = {"plain": [0, 0], "cryptbam": [0, 0]}    # het-deleted exons flagged / total
+    sizes = {"standard_outsider_size": [], "cryptbam_outsider_size": [], "cryptbam_other_analyst_skipped_bytes": []}
+    truth_masked_positions = []
+    for i in range(rounds):
+        rng = random.Random(5000 + i)
+        pick = rng.sample(elig, n_hom + n_het)
+        kinds = {j: ("hom" if k < n_hom else "del") for k, j in enumerate(pick)}
+        cnvs = {}
+        for j, kind in kinds.items():
+            c, s, e = exons[j]
+            cnvs.setdefault(c, []).append((c, s, e, kind))
+        sd = f"{od}/round{i}"
+        os.makedirs(sd, exist_ok=True)
+        s_bam = make_cnv_sample(sub, f"{sd}/sample.bam", cnvs, snps, frac, 6000 + i)
+        with open(f"{sd}/std.c4gh", "wb") as f:
+            c4gh.write(f, [("all", b"\0" + open(s_bam, "rb").read())], {"all": os.urandom(32)},
+                       [(c4gh.load_pk(r["pubkey"]), {"all"}) for r in pol["recipients"].values()])
+        sizes["standard_outsider_size"].append(os.path.getsize(f"{sd}/std.c4gh"))
+        encrypt(s_bam, pol, f"{sd}/cb", log=quiet, layout="class", jobs=8)
+        sizes["cryptbam_outsider_size"].append(os.path.getsize(f"{sd}/cb.bam.c4gh"))
+        with open(f"{sd}/cb.bam.c4gh", "rb") as f:
+            _, edits = c4gh.read_header(f, c4gh.load_sk(f"{K}/{other}.sec"))
+        sizes["cryptbam_other_analyst_skipped_bytes"].append(sum(edits[0::2]))
+        view = decrypt(f"{sd}/cb.bam.c4gh", f"{K}/{who}.sec", f"{sd}/analyst.bam")
+        a, v = pysam.AlignmentFile(s_bam), pysam.AlignmentFile(view)
+        n_truth = 0
+        for j, (c, s, e) in enumerate(exons):
+            t = no_base(a, c, s, e)
+            n_truth += int(t.sum())
+            for key, p in (("plain", t), ("cryptbam", no_base(v, c, s, e))):
+                pos[key][0] += int((p & t).sum())
+                pos[key][1] += int((p & ~t).sum())
+                pos[key][2] += int((~p & t).sum())
+                if j in elig:
+                    ex[key][0].append(1 if kinds.get(j) == "hom" else 0)
+                    ex[key][1].append(float(p.mean()))
+                    if kinds.get(j) == "del":
+                        het_flag[key][0] += int(p.mean() >= thr)
+                        het_flag[key][1] += 1
+        truth_masked_positions.append(n_truth)
+        for f in glob.glob(f"{sd}/*"):
+            os.remove(f)
+
+    def pr(tp, fp, fn):
+        return {"precision": round(tp / (tp + fp), 4) if tp + fp else None,
+                "recall": round(tp / (tp + fn), 4) if tp + fn else None, "tp": tp, "fp": fp, "fn": fn}
+
+    exon_res = {}
+    for key, (y, sc) in ex.items():
+        y, sc = np.array(y), np.array(sc)
+        flag = sc >= thr
+        exon_res[key] = {**pr(int((flag & (y == 1)).sum()), int((flag & (y == 0)).sum()), int((~flag & (y == 1)).sum())),
+                         "auroc": auc(y.tolist(), sc.tolist()), "n": int(len(y)), "positives": int(y.sum()),
+                         "het_deleted_exons_flagged": f"{het_flag[key][0]}/{het_flag[key][1]}"}
+    R["R7"] = {"params": {"source": "NA12878 real reads (1000G 30x) restricted to the panel genes", "panel": panel,
+                          "design": design, "policy": MODE["policy"], "analyst": who, "insider_without_panel": other,
+                          "rounds": rounds, "per_round": {"homozygous_exon_deletions": n_hom, "het_exon_deletions": n_het},
+                          "read_pair_keep_fraction": frac, "exons": len(exons), "exons_eligible": len(elig),
+                          "exon_filter": "CDS exons >= 60 bp; deletions drawn from exons with mean depth >= 5",
+                          "exon_flag_threshold": f"fraction of positions without A/C/G/T >= {thr}",
+                          "background_depth": "default (= depth 10), scope = panel genes", "layout": "class"},
+               "truth_masked_positions_per_round": truth_masked_positions,
+               "authorized_positions": int(sum(e - s for _, s, e in exons)),
+               "position_level": {k: pr(*v) for k, v in pos.items()},
+               "exon_level": exon_res,
+               "sizes": {k: {"values": v, "distinct": len(set(v))} for k, v in sizes.items()}}
+
+
 # ---- R6: size inference (semi-simulated) ------------------------------------------
 def r6(W, bam, design, R, n=20, panels=("wes_hereditary_cancer", "tsc")):
     od = f"{W}/r6{MODE['sfx']}"
@@ -566,6 +671,8 @@ def main():
             r5(W, bam, a.design, R)
         elif p == "R6":
             r6(W, bam, a.design, R)
+        elif p == "R7":
+            r7(W, bam, a.design, R)
         R.setdefault("_wall_s", {})[p] = round(time.time() - t, 1)
         json.dump(R, open(out, "w"), indent=1)
         print(p, "done", round(time.time() - t), "s", flush=True)

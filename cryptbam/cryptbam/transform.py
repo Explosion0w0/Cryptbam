@@ -17,6 +17,7 @@ LUT = np.full(256, -1, np.int8)
 for i, b in enumerate(BASES):
     LUT[ord(b)] = i
 DEL, NODATA = 4, 5
+CHARS = np.frombuffer(b"ACGT-N", np.uint8)
 
 
 def primary(r):
@@ -98,9 +99,20 @@ def bedgraph(contig, ws, depth):
 
 # ---- pileup compression -----------------------------------------------------------
 def pileup(bam, contig, ws, we, min_mapq=1, min_bq=13):
-    """counts (n,5: A C G T del), base-quality sums (n,4), MAPQ sums (n), insertions {pos: Counter}."""
+    """counts (n,5: A C G T del), base-quality sums (n,4), MAPQ sums (n), insertions {pos: Counter}.
+    Base observations are buffered and summed with bincount (sums of integers: exact)."""
     n = we - ws
     cnt, bq, mq, ins = np.zeros((n, 5), np.int32), np.zeros((n, 4)), np.zeros(n), defaultdict(Counter)
+    keys, quals, buffered = [], [], 0
+
+    def flush():
+        if keys:
+            k, w = np.concatenate(keys), np.concatenate(quals)
+            cnt[:, :4] += np.bincount(k, minlength=4 * n).reshape(n, 4).astype(np.int32)
+            bq[:] += np.bincount(k, weights=w, minlength=4 * n).reshape(n, 4)
+            keys.clear()
+            quals.clear()
+
     for r in bam.fetch(contig, ws, we):
         if not primary(r) or r.is_duplicate or r.is_qcfail or r.mapping_quality < min_mapq:
             continue
@@ -112,11 +124,11 @@ def pileup(bam, contig, ws, we, min_mapq=1, min_bq=13):
             if op in (0, 7, 8):
                 if b > a:
                     s = q + a - rpos
-                    base, bqs = LUT[seq[s:s + b - a]].astype(int), qual[s:s + b - a]
+                    base, bqs = LUT[seq[s:s + b - a]].astype(np.int64), qual[s:s + b - a]
                     ok = (base >= 0) & (bqs >= min_bq)
-                    pos = np.arange(a - ws, b - ws)[ok]
-                    np.add.at(cnt, (pos, base[ok]), 1)
-                    np.add.at(bq, (pos, base[ok]), bqs[ok])
+                    keys.append((np.arange(a - ws, b - ws)[ok]) * 4 + base[ok])
+                    quals.append(bqs[ok].astype(np.float64))
+                    buffered += b - a
                     mq[a - ws:b - ws] += r.mapping_quality
                 rpos, q = rpos + ln, q + ln
             elif op == 1:
@@ -129,6 +141,10 @@ def pileup(bam, contig, ws, we, min_mapq=1, min_bq=13):
                 rpos += ln
             elif op == 4:
                 q += ln
+        if buffered > 4_000_000:
+            flush()
+            buffered = 0
+    flush()
     return cnt, bq, mq, ins
 
 
@@ -167,13 +183,33 @@ def consensus_reads(bam, header, contig, ws, we, K, read_len=150, quantize=False
         free = [j for j in reversed(range(K)) if DEL not in (lay[p - 1, j], lay[p, j])]
         for j in free[:round(K * f)]:
             ins_at[j][p] = ctr.most_common(1)[0][0]
+    ins_pos = [np.array(sorted(il), dtype=np.int64) for il in ins_at]
+    hcum = np.r_[0, np.cumsum(d > 0)]
+
+    def slow(al, il, s, e):
+        cig, seq, qual = [], [], []
+        for p in range(s, e):
+            if p > s and p in il:
+                cig.append((1, len(il[p])))
+                seq.append(il[p])
+                qual += [30] * len(il[p])
+            if al[p] == DEL:
+                cig.append((2, 1))
+            else:
+                cig.append((0, 1))
+                seq.append("N" if al[p] == NODATA else BASES[al[p]])
+                qual.append(2 if al[p] == NODATA else int(meanq[p, al[p]]))
+        return cig, "".join(seq), array("B", qual)
+
     reads = []
     for j in range(K):
-        al, il = lay[:, j], ins_at[j]
+        al, il, ip = lay[:, j], ins_at[j], ins_pos[j]
+        isdel = al == DEL
+        blocked = set(np.flatnonzero(isdel | np.r_[False, isdel[:-1]]).tolist()) | set(il)
         cuts, c = [0], (j * read_len) // K or read_len    # staggered starts per layer
         while c < n:                                       # avoid cutting at a deletion/insertion
             c0 = c
-            while c < n and c - c0 < read_len and (DEL in (al[c], al[c - 1]) or c in il):
+            while c < n and c - c0 < read_len and c in blocked:
                 c += 1
             cuts.append(min(c, n))
             c += read_len
@@ -185,25 +221,22 @@ def consensus_reads(bam, header, contig, ws, we, K, read_len=150, quantize=False
                 e -= 1
             if s >= e:
                 continue
-            cig, seq, qual = [], [], []
-            for p in range(s, e):
-                if p > s and p in il:
-                    cig.append((1, len(il[p])))
-                    seq.append(il[p])
-                    qual += [30] * len(il[p])
-                if al[p] == DEL:
-                    cig.append((2, 1))
-                else:
-                    cig.append((0, 1))
-                    seq.append("N" if al[p] == NODATA else BASES[al[p]])
-                    qual.append(2 if al[p] == NODATA else int(meanq[p, al[p]]))
-            has = d[s:e] > 0
+            idx = al[s:e]
+            lo = np.searchsorted(ip, s, side="right")      # insertions strictly inside (s, e)
+            if (idx == DEL).any() or (lo < len(ip) and ip[lo] < e):
+                cig, seq, qual = slow(al, il, s, e)
+            else:                                          # no indel: vectorised, same bytes
+                cig, seq = [(0, e - s)], CHARS[idx].tobytes().decode()
+                qv = meanq[np.arange(s, e), np.minimum(idx, 3)]
+                qv[idx == NODATA] = 2
+                qual = array("B", qv.astype(np.uint8).tobytes())
+            nh = int(hcum[e] - hcum[s])
             r = pysam.AlignedSegment(header)
             r.query_name, r.flag = f"{name}.{j}.{k}", 16 * (j % 2)
             r.reference_id, r.reference_start = header.get_tid(contig), ws + s
-            r.mapping_quality = int(min(60, round(meanmq[s:e][has].mean()))) if has.any() else 0
+            r.mapping_quality = int(min(60, round(meanmq[s:e][d[s:e] > 0].mean()))) if nh else 0
             r.cigartuples = merge(cig)
-            r.query_sequence, r.query_qualities = "".join(seq), array("B", qual)
+            r.query_sequence, r.query_qualities = seq, qual
             reads.append(r)
     return sorted(reads, key=lambda x: x.reference_start)
 

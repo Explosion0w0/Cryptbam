@@ -331,7 +331,9 @@ def part_b(W, ref, R, n, jitter):
     out = [t for t in merged(brca1) if not intersect([t], [dele])]
     rng = np.random.default_rng(7)
     feats = {k: [] for k in ("standard_outsider_size", "cb10_reads_outsider_size", "cb10_depth_outsider_size",
-                             "cb10_other_insider_skipped_bytes", "cb0_reads_outsider_size", "cb0_other_insider_skipped_bytes",
+                             "cb10_other_insider_skipped_bytes", "cb10realbg_reads_outsider_size",
+                             "cb10realbg_other_insider_skipped_bytes", "cb0_reads_outsider_size",
+                             "cb0_other_insider_skipped_bytes",
                              "plain_insider_brca1_exon_ratio", "cb10_breast_analyst_brca1_exon_ratio")}
     y, depths = [], []
     for i in range(n):
@@ -343,12 +345,15 @@ def part_b(W, ref, R, n, jitter):
         y.append(int(has))
         standard(bam, pol, f"{sd}/std.c4gh")
         feats["standard_outsider_size"].append(os.path.getsize(f"{sd}/std.c4gh"))
-        for k in (10, 0):
-            pk = load_policy(POLICY, {g: k for g in pol["gene_sets"]})
+        # cb10: gene sets and background scaled to K=10; cb10realbg: background keeps real reads;
+        # cb0: real reads everywhere. Background limited to the simulation windows (= capture kit).
+        scope = f"{W}/{tag}/s0/windows.bed"
+        for k, bgk in ((10, 10), ("10realbg", 0), (0, 0)):
+            pk = load_policy(POLICY, {g: 10 if k else 0 for g in pol["gene_sets"]})
             keys_for(pk, K)
-            encrypt(bam, pk, f"{sd}/cb{k}", log=quiet, layout="class")
+            encrypt(bam, pk, f"{sd}/cb{k}", log=quiet, layout="class", background_depth=bgk, scope=scope, jobs=8)
             feats[f"cb{k}_reads_outsider_size"].append(os.path.getsize(f"{sd}/cb{k}.bam.c4gh"))
-            if k:
+            if k == 10:
                 feats["cb10_depth_outsider_size"].append(os.path.getsize(f"{sd}/cb{k}.depth.c4gh"))
             with open(f"{sd}/cb{k}.bam.c4gh", "rb") as f:
                 _, edits = c4gh.read_header(f, c4gh.load_sk(f"{K}/{other}.sec"))
@@ -362,6 +367,7 @@ def part_b(W, ref, R, n, jitter):
             os.remove(f)
     R[tag] = {"samples": n, "with_deletion": sum(y), "seeds": list(range(100, 100 + n)), "depths": depths,
               "deletion": "chr17:43070000-43080000 het (BRCA1_del)", "insider_without_brca1": other,
+              "scope": "background limited to the simulation windows of s0 (same for every sample)",
               "auroc": {k: auc(y, v) for k, v in feats.items()}, "values": feats, "labels": y}
 
 

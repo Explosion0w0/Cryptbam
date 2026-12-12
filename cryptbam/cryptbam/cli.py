@@ -35,6 +35,12 @@ def main(argv=None):
     e.add_argument("--set-depth", action="append", default=[], metavar="GENESET=K",
                    help="override one gene set, e.g. --set-depth a-thalassemia=0 --set-depth breast_cancer=30")
     e.add_argument("--no-background", action="store_true", help="drop reads outside every BED")
+    e.add_argument("--background-depth", type=int, default=None, metavar="K",
+                   help="synthetic reads per position outside every BED (default: --depth; 0 = keep real reads)")
+    e.add_argument("--scope", metavar="BED",
+                   help="limit the background to these regions (e.g. the exome capture kit); gene sets are always kept")
+    e.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1),
+                   help="contigs processed in parallel (output does not depend on it)")
     e.add_argument("--layout", choices=["genomic", "class"], default="genomic",
                    help="class = one run per access class (much less padding for exon-level BEDs; output is unsorted)")
     e.add_argument("--reference", help="FASTA the input was aligned to (required for CRAM input)")
@@ -69,7 +75,8 @@ def main(argv=None):
         access, _ = encrypt(a.bam, load_policy(a.policy, over), a.out, a.depth,
                             background=not a.no_background, layout=a.layout, reference=a.reference,
                             tmpdir=a.tmpdir, threads=a.threads, depth_bin=a.depth_bin,
-                            background_bin=a.background_bin)
+                            background_bin=a.background_bin, background_depth=a.background_depth, jobs=a.jobs,
+                            scope=a.scope)
         print(json.dumps(access, indent=1))
     else:
         from . import depthfmt

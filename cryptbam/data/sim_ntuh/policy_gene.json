@@ -36,11 +36,17 @@
    "reads": [
     "wes_pediatric_cv"
    ],
+   "coverage": [
+    "wes_pediatric_cv"
+   ],
    "role": "小兒心臟疾病分析人員"
   },
   "renal_analyst": {
    "pubkey": "keys/renal_analyst.pub",
    "reads": [
+    "wes_hypokalemia_renal_disease"
+   ],
+   "coverage": [
     "wes_hypokalemia_renal_disease"
    ],
    "role": "腎臟疾病疾病分析人員"
@@ -50,11 +56,17 @@
    "reads": [
     "wes_hereditary_cancer"
    ],
+   "coverage": [
+    "wes_hereditary_cancer"
+   ],
    "role": "遺傳性癌症症候群分析人員"
   },
   "acmg_sf_analyst": {
    "pubkey": "keys/acmg_sf_analyst.pub",
    "reads": [
+    "wes_acmg_sf_v3_2"
+   ],
+   "coverage": [
     "wes_acmg_sf_v3_2"
    ],
    "role": "與健康相關套組基因分析人員"
@@ -64,6 +76,9 @@
    "reads": [
     "breast_cancer"
    ],
+   "coverage": [
+    "breast_cancer"
+   ],
    "role": "乳癌分析人員"
   },
   "ovarian_analyst": {
@@ -71,11 +86,17 @@
    "reads": [
     "ovarian_cancer"
    ],
+   "coverage": [
+    "ovarian_cancer"
+   ],
    "role": "卵巢癌分析人員"
   },
   "thal_analyst": {
    "pubkey": "keys/thal_analyst.pub",
    "reads": [
+    "a-thalassemia"
+   ],
+   "coverage": [
     "a-thalassemia"
    ],
    "role": "地中海型貧血分析人員"
@@ -91,7 +112,7 @@
     "ovarian_cancer",
     "a-thalassemia"
    ],
-   "role": "CNV 分析人員（只讀真實深度檔）"
+   "role": "CNV 分析人員（只讀 7 組的真實深度檔）"
   },
   "owner": {
    "pubkey": "keys/owner.pub",

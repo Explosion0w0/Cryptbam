@@ -1,4 +1,5 @@
 {
+  "scope": "generanges/scope.bed",
   "gene_sets": {
     "breast_cancer":  {"bed": "generanges/breast_cancer_risk_genes.bed",  "depth": 10},
     "ovarian_cancer": {"bed": "generanges/ovarian_cancer_risk_genes.bed", "depth": 10},

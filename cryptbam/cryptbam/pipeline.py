@@ -22,10 +22,14 @@ Per gene set:  depth       0 = real reads (only clipped), K > 0 = K synthetic re
                quantize_af round allele fractions to 0 / 0.5 / 1 (hides allelic imbalance)
                softclip    "drop" (default) | "inside"
 A region shared by several gene sets uses the most protective setting.
+Optional top-level "scope": BED limiting the background (e.g. the exome capture kit, or the
+regions a demo BAM was extracted from). Outside every BED the background is scaled like a gene
+set (background_depth, default = the default depth) and readable only by "background" readers.
 """
 import gzip
 import heapq
 import json
+import multiprocessing
 import os
 import struct
 import tempfile
@@ -35,7 +39,7 @@ import zlib
 import pysam
 
 from . import bgzf, c4gh, depthfmt
-from .regions import BACKGROUND, PUBLIC, build_atoms, read_bed, readable
+from .regions import BACKGROUND, PUBLIC, Atom, build_atoms, read_bed, readable
 from .transform import clip_read, consensus_reads, primary, true_depth
 
 
@@ -48,6 +52,8 @@ def load_policy(path, depth_overrides=None):
             gs["depth"] = depth_overrides[name]
     for r in pol["recipients"].values():
         r["pubkey"] = os.path.join(base, r["pubkey"])
+    if pol.get("scope"):
+        pol["scope"] = os.path.join(base, pol["scope"])
     return pol
 
 
@@ -75,18 +81,25 @@ def _read_bam_header(f):
 
 
 def encrypt(bam_path, policy, out, default_depth=10, read_len=150, background=True, log=print, layout="genomic",
-            reference=None, tmpdir=None, threads=4, depth_bin=1, background_bin=100):
+            reference=None, tmpdir=None, threads=4, depth_bin=1, background_bin=100, background_depth=None, jobs=1,
+            scope=None):
     """Write OUT.bam.c4gh, OUT.depth.c4gh and OUT.owner_manifest.json.
     depth_bin / background_bin: bp per stored depth value in gene-set / background regions.
-    Records, bedGraph text and ciphertext are staged (compressed) in a temporary directory
+    background_depth: K synthetic reads per position outside every BED (None = default_depth,
+    0 = keep the real reads, only clipped). jobs: contigs staged in parallel worker processes;
+    the output does not depend on it. scope: BED limiting the background (e.g. the capture kit of
+    an exome); gene sets are always kept. With a scaled background only contigs named in a BED or
+    the scope are tiled, so which contigs have reads does not change the file.
+    Records, depth blocks and ciphertext are staged (compressed) in a temporary directory
     (in `tmpdir`, default: next to OUT) and streamed in chunks, so RAM stays bounded even
     for whole-chromosome background atoms. `reference` (FASTA) is needed for CRAM input."""
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     tmpdir = tmpdir or os.path.dirname(os.path.abspath(out))
-    with pysam.AlignmentFile(bam_path, reference_filename=reference) as bam, \
-            tempfile.TemporaryDirectory(dir=tmpdir, prefix=".cryptbam-") as work:
-        return _encrypt(bam, policy, out, default_depth, read_len, background, log, layout, work, threads,
-                        depth_bin, background_bin)
+    scope = scope or policy.get("scope")
+    with tempfile.TemporaryDirectory(dir=tmpdir, prefix=".cryptbam-") as work:
+        return _encrypt(bam_path, reference, policy, out, default_depth, read_len, background, log, layout, work,
+                        threads, depth_bin, background_bin,
+                        default_depth if background_depth is None else background_depth, jobs, scope)
 
 
 CHUNK = 0xff00 * 256                   # ~16 MB, a whole number of BGZF blocks (bgzf.compress is chunkable)
@@ -162,103 +175,166 @@ def _rm(f):
     os.remove(f.name)
 
 
-def _encrypt(bam, policy, out, default_depth, read_len, background, log, layout, work, threads=4,
-             depth_bin=1, background_bin=100):
-    h = bam.header.to_dict()           # drop @PG CL (paths) and @CO (free text)
-    header = pysam.AlignmentHeader.from_dict(
-        {"HD": {"VN": "1.6", "SO": "coordinate" if layout == "genomic" else "unsorted"}, "SQ": h["SQ"],
-         "RG": h.get("RG", []), "PG": [{"ID": "cryptbam", "PN": "cryptbam"}]})
-    gene_sets = policy["gene_sets"]
-    beds = {g: s["bed"] for g, s in gene_sets.items()}
-    # Only tile contigs that have reads or appear in a BED: a real GRCh38 header has
-    # thousands of contigs and every atom costs at least one 64 KiB segment.
-    used = _contigs_with_reads(bam) | {c for p in beds.values() for c, _, _ in read_bed(p)}
-    contigs = [(c, n) for c, n in zip(bam.references, bam.lengths) if c in used]
+WIN = 1_000_000                        # bp per synthetic-read window (bounds pileup memory)
+
+
+def _synthetic(bam, header, a, k, read_len, quant, name):
+    """K synthetic reads per position of atom `a`, in coordinate order. Atoms longer than WIN
+    (whole-chromosome background) are built window by window: every window is tiled
+    independently, so depth stays exactly K and RAM stays bounded."""
+    if a.end - a.start <= WIN:
+        yield from consensus_reads(bam, header, a.contig, a.start, a.end, k, read_len, quant, name)
+        return
+    for w, s in enumerate(range(a.start, a.end, WIN)):
+        yield from consensus_reads(bam, header, a.contig, s, min(s + WIN, a.end), k, read_len, quant, f"{name}w{w}")
+
+
+_CTX = {}                              # set before the worker pool forks
+
+
+def _stage_contig(job):
+    """Stage the atoms of one contig: records -> BGZF content per atom, depth -> zlib blocks.
+    Runs in a worker process (or in-process when jobs=1). Returns per-atom staging info."""
+    gi, items = job
+    c = _CTX
+    header = pysam.AlignmentHeader.from_dict(c["header"])
+    rec_path, content_path, depth_path = (os.path.join(c["work"], f"{x}.{gi}") for x in ("records", "content", "depth"))
+    res, t0 = [], time.time()
+    with pysam.AlignmentFile(c["bam"], reference_filename=c["reference"]) as bam, \
+            open(depth_path, "wb") as depth_stage:
+        with pysam.AlignmentFile(rec_path, "wb", header=header, threads=c["threads"]) as writer:
+            for i, a in items:
+                bg = a.cls == BACKGROUND
+                k, quant, soft = (c["background_depth"], False, "drop") if bg else \
+                    scaling(c["gene_sets"], a.labels, c["default_depth"])
+                recs = _synthetic(bam, header, a, k, c["read_len"], quant, f"syn{i}") if k \
+                    else _clipped(bam, a, header, soft)
+                n_recs = 0
+                for r in recs:
+                    writer.write(r)
+                    n_recs += 1
+                chunks, total = [], 0            # 1 Mb chunks: a whole chromosome would not fit in memory
+                bin_w = c["background_bin"] if bg else c["depth_bin"]
+                for s in range(a.start, a.end, depthfmt.CHUNK):
+                    dep = true_depth(bam, a.contig, s, min(s + depthfmt.CHUNK, a.end))
+                    z = zlib.compress(depthfmt.block(a.contig, s, dep, bin_w), 1)
+                    chunks.append((depth_stage.tell(), len(z)))
+                    depth_stage.write(z)
+                    total += int(dep.sum())
+                res.append([i, k, n_recs, chunks, total])
+    t1 = time.time()
+    # split the record stream back into atoms (records are length-prefixed, counts known) and
+    # BGZF-compress each atom's records: the same bytes as compressing them on their own
+    with gzip.open(rec_path, "rb") as raw, open(content_path, "wb") as content:
+        _read_bam_header(raw)
+        for r in res:
+            off = content.tell()
+            r.append((off, _records(raw, r[2], content.write)))
+    os.remove(rec_path)
+    return gi, res, t1 - t0, time.time() - t1
+
+
+def _encrypt(bam_path, reference, policy, out, default_depth, read_len, background, log, layout, work, threads=4,
+             depth_bin=1, background_bin=100, background_depth=10, jobs=1, scope=None):
+    with pysam.AlignmentFile(bam_path, reference_filename=reference) as bam:
+        h = bam.header.to_dict()       # drop @PG CL (paths) and @CO (free text)
+        hdict = {"HD": {"VN": "1.6", "SO": "coordinate" if layout == "genomic" else "unsorted"}, "SQ": h["SQ"],
+                 "RG": h.get("RG", []), "PG": [{"ID": "cryptbam", "PN": "cryptbam"}]}
+        gene_sets = policy["gene_sets"]
+        beds = {g: s["bed"] for g, s in gene_sets.items()}
+        # Only tile contigs that have reads or appear in a BED: a real GRCh38 header has
+        # thousands of contigs and every atom costs at least one 64 KiB segment.
+        used = {c for p in beds.values() for c, _, _ in read_bed(p)}
+        scoped = {}
+        for c, a, b in read_bed(scope) if scope else ():
+            scoped.setdefault(c, []).append((a, b))
+        used |= set(scoped)
+        if not (background and background_depth):    # real background: also contigs that have reads
+            used |= _contigs_with_reads(bam)
+        contigs = [(c, n) for c, n in zip(bam.references, bam.lengths) if c in used]
     atoms = build_atoms(beds, contigs, log)
+    if scope:
+        atoms = _limit_background(atoms, scoped)
     classes = sorted({a.cls for a in atoms})
-    # Pass 1: every atom's records go through ONE BAM writer (opening a writer per atom
-    # costs 0.5-4 s with a full GRCh38 header); its depth blocks go to a stage file as
-    # zlib-compressed 1 Mb chunks. Both stages are compressed: uncompressed they would be
-    # ~350 GB + ~26 GB for a 30x WGS.
-    tmp = os.path.join(work, "records.bam")
-    depth_stage = open(os.path.join(work, "depth.stage"), "w+b")
-    plan, timing, t0 = [], {}, time.time()
-    with pysam.AlignmentFile(tmp, "wb", header=header, threads=threads) as writer:
-        for i, a in enumerate(atoms):
-            if a.cls == BACKGROUND and not background:
-                continue
-            k, quant, soft = scaling(gene_sets, a.labels, default_depth)
-            if k and a.cls != BACKGROUND:
-                recs = consensus_reads(bam, header, a.contig, a.start, a.end, k, read_len, quant, f"syn{i}")
-            else:
-                recs = _clipped(bam, a, header, soft)
-            n_recs = 0
-            for r in recs:
-                writer.write(r)
-                n_recs += 1
-            del recs
-            chunks, total = [], 0                # 1 Mb chunks: a whole chromosome would not fit in memory
-            bin_w = background_bin if a.cls == BACKGROUND else depth_bin
-            for s in range(a.start, a.end, depthfmt.CHUNK):
-                dep = true_depth(bam, a.contig, s, min(s + depthfmt.CHUNK, a.end))
-                z = zlib.compress(depthfmt.block(a.contig, s, dep, bin_w), 1)
-                chunks.append((depth_stage.tell(), len(z)))
-                depth_stage.write(z)
-                total += int(dep.sum())
-            plan.append((a, k, n_recs, chunks, total))
-        timing["records_and_depth_s"] = round(time.time() - t0, 1)
-        t0 = time.time()
-    timing["writer_close_s"] = round(time.time() - t0, 1)
+    header = pysam.AlignmentHeader.from_dict(hdict)
+
+    # Pass 1 (parallel over contigs): records and depth of every atom go to per-contig stage
+    # files, compressed (uncompressed they would be ~350 GB + ~26 GB for a 30x WGS).
+    order = {c: n for n, (c, _) in enumerate(contigs)}
+    jobs_by_contig = {}
+    for i, a in enumerate(atoms):
+        if a.cls == BACKGROUND and not background:
+            continue
+        jobs_by_contig.setdefault(order[a.contig], []).append((i, a))
+    todo = sorted(jobs_by_contig.items(), key=lambda kv: -sum(a.end - a.start for _, a in kv[1]))
+    _CTX.update(bam=bam_path, reference=reference, header=hdict, work=work, gene_sets=gene_sets,
+                default_depth=default_depth, background_depth=background_depth, read_len=read_len,
+                depth_bin=depth_bin, background_bin=background_bin, threads=1 if jobs > 1 else threads)
+    staged, timing, t0 = {}, {"jobs": jobs, "stage_cpu_s": 0.0, "compress_cpu_s": 0.0}, time.time()
+    if jobs > 1:
+        with multiprocessing.get_context("fork").Pool(min(jobs, len(todo))) as pool:
+            done = list(pool.imap_unordered(_stage_contig, todo))
+    else:
+        done = [_stage_contig(j) for j in todo]
+    for gi, res, ts, tc in done:
+        staged[gi] = res
+        timing["stage_cpu_s"] += ts
+        timing["compress_cpu_s"] += tc
+    timing = {k: round(v, 1) if isinstance(v, float) else v for k, v in timing.items()}
+    timing["stage_wall_s"] = round(time.time() - t0, 1)
     t0 = time.time()
 
-    # Pass 2: split the record stream back into atoms (BAM records are length-prefixed and
-    # each atom's count is known), compress, and encrypt straight into two body files.
-    def depth_text(chunks, sink):
+    # Pass 2 (sequential): encrypt the staged content in atom order into two body files.
+    files = {}
+
+    def stage(kind, gi):
+        if (kind, gi) not in files:
+            files[kind, gi] = open(os.path.join(work, f"{kind}.{gi}"), "rb")
+        return files[kind, gi]
+
+    def depth_text(gi, chunks, sink):
+        f = stage("depth", gi)
         for off, n in chunks:
-            sink(zlib.decompress(_staged(depth_stage, off, n)))
+            sink(zlib.decompress(_staged(f, off, n)))
 
     reads = c4gh.RunWriter(open(os.path.join(work, "reads.body"), "w+b"), classes + [PUBLIC])
     depth = c4gh.RunWriter(open(os.path.join(work, "depth.body"), "w+b"), classes + [PUBLIC])
-    raw = gzip.open(tmp, "rb")
-    reads.add(PUBLIC, bgzf.compress(_read_bam_header(raw)), bgzf.padding)
+    reads.add(PUBLIC, bgzf.compress(_read_bam_header(_header_stream(header))), bgzf.padding)
     depth.add(PUBLIC, depthfmt.header(contigs), depthfmt.fill, depthfmt.MIN_GAP)
-    content_stage = open(os.path.join(work, "content.stage"), "w+b") if layout == "class" else None
-    grouped = {}                       # layout="class": class -> [(content offset, length, depth chunks)]
+    grouped = {}                       # layout="class": class -> [(contig, content offset, length, depth chunks)]
     manifest = []
-    for a, k, n, d_chunks, total in plan:
-        if layout == "class":
-            c_off = content_stage.tell()
-            nbytes = _records(raw, n, content_stage.write)
-            grouped.setdefault(a.cls, []).append((c_off, nbytes, d_chunks))
-        else:
-            reads.begin(a.cls)
-            _records(raw, n, reads.write)
-            nbytes = reads.end(bgzf.padding)
-            depth.begin(a.cls)
-            depth_text(d_chunks, depth.write)
-            depth.end(depthfmt.fill, depthfmt.MIN_GAP)
-        manifest.append({"region": f"{a.contig}:{a.start}-{a.end}", "class": a.cls, "depth": k,
-                         "records": n, "bytes": nbytes, "true_depth": round(total / (a.end - a.start), 2)})
-        log(f"{manifest[-1]['region']:>28} {a.cls:<16} depth={k or 'raw'} records={n}")
-    raw.close()
-    os.remove(tmp)
-    timing["split_and_compress_s"] = round(time.time() - t0, 1)
-    t0 = time.time()
+    for gi in sorted(staged):
+        for i, k, n, d_chunks, total, (c_off, c_len) in staged[gi]:
+            a = atoms[i]
+            if layout == "class":
+                grouped.setdefault(a.cls, []).append((gi, c_off, c_len, d_chunks))
+                nbytes = c_len
+            else:
+                reads.begin(a.cls)
+                _copy(stage("content", gi), c_off, c_len, reads.write)
+                nbytes = reads.end(bgzf.padding)
+                depth.begin(a.cls)
+                depth_text(gi, d_chunks, depth.write)
+                depth.end(depthfmt.fill, depthfmt.MIN_GAP)
+            manifest.append({"region": f"{a.contig}:{a.start}-{a.end}", "class": a.cls, "depth": k,
+                             "records": n, "bytes": nbytes, "true_depth": round(total / (a.end - a.start), 2)})
+            log(f"{manifest[-1]['region']:>28} {a.cls:<16} depth={k or 'raw'} records={n}")
     for cls, chunks in grouped.items():          # first-appearance (genomic) order
         reads.begin(cls)
         depth.begin(cls)
-        for c_off, c_len, d_chunks in chunks:
-            _copy(content_stage, c_off, c_len, reads.write)
-            depth_text(d_chunks, depth.write)
+        for gi, c_off, c_len, d_chunks in chunks:
+            _copy(stage("content", gi), c_off, c_len, reads.write)
+            depth_text(gi, d_chunks, depth.write)
         reads.end(bgzf.padding)
         depth.end(depthfmt.fill, depthfmt.MIN_GAP)
     for w, eof in ((reads, bgzf.EOF), (depth, depthfmt.eof())):
         w.begin(PUBLIC)
         w.write(eof)
         w.end(None)
-    for f in (depth_stage, content_stage):     # free the stages before the outputs are written
-        if f:
-            _rm(f)
+    for f in files.values():           # free the stages before the outputs are written
+        _rm(f)
+    timing["split_and_copy_s"] = round(time.time() - t0, 1)
+    t0 = time.time()
 
     access = {}
     for suffix, runs, field in ((".bam.c4gh", reads, "reads"), (".depth.c4gh", depth, "coverage")):
@@ -274,5 +350,40 @@ def _encrypt(bam, policy, out, default_depth, read_len, background, log, layout,
     timing["crypt4gh_write_s"] = round(time.time() - t0, 1)
     with open(out + ".owner_manifest.json", "w") as f:     # owner-only: reveals per-region record counts
         json.dump({"access": access, "timing": timing, "depth_bin": {"gene_sets": depth_bin, "background": background_bin},
-                   "atoms": manifest}, f, indent=1)
+                   "background_depth": background_depth if background else None, "atoms": manifest}, f, indent=1)
     return access, manifest
+
+
+def _limit_background(atoms, scoped):
+    """Keep background atoms only where they overlap the scope intervals."""
+    for c in scoped:
+        iv = sorted(scoped[c])
+        m = [list(iv[0])]
+        for a, b in iv[1:]:
+            if a <= m[-1][1]:
+                m[-1][1] = max(m[-1][1], b)
+            else:
+                m.append([a, b])
+        scoped[c] = m
+    out = []
+    for a in atoms:
+        if a.cls != BACKGROUND:
+            out.append(a)
+            continue
+        for s, e in scoped.get(a.contig, ()):
+            s, e = max(s, a.start), min(e, a.end)
+            if s < e:
+                out.append(Atom(a.contig, s, e, a.labels))
+    return out
+
+
+def _header_stream(header):
+    """Uncompressed BAM header bytes of `header`, as a stream (via a header-only BAM in memory)."""
+    import io
+    path = os.path.join(_CTX["work"], "header.bam")
+    with pysam.AlignmentFile(path, "wb", header=header):
+        pass
+    with gzip.open(path, "rb") as f:
+        data = f.read()
+    os.remove(path)
+    return io.BytesIO(data)

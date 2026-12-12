@@ -1,4 +1,5 @@
 {
+  "scope": "beds/scope.bed",
   "gene_sets": {
     "breast_cancer":  {"bed": "beds/breast_cancer.bed",  "depth": 10},
     "ovarian_cancer": {"bed": "beds/ovarian_cancer.bed", "depth": 10},

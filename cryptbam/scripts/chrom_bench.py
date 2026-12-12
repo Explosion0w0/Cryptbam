@@ -76,6 +76,8 @@ def main():
     ap.add_argument("--chrom", default="chr13")
     ap.add_argument("--layout", default="class", choices=["class", "genomic"])
     ap.add_argument("--json", default=None)
+    ap.add_argument("--jobs", type=int, default=8, help="contigs encrypted in parallel")
+    ap.add_argument("--background-depth", type=int, default=None, help="K outside the BEDs (default: same as gene sets; 0 = real reads)")
     a = ap.parse_args()
     W, ref, chrom = os.path.abspath(a.work), os.path.abspath(a.ref), a.chrom
     od = f"{W}/chrom_{chrom}.{a.layout}"
@@ -97,7 +99,12 @@ def main():
 
     K = f"{W}/keys_sim7"
     pol = sim7_policy("cds_mane_20", K)
+    # only this chromosome: every contig named in a BED is tiled completely (a scaled background
+    # costs the same whether or not the input has reads there)
+    for g, gs in pol["gene_sets"].items():
+        gs["bed"] = write_bed([x for x in read_bed(gs["bed"]) if x[0] == chrom], f"{od}/{g}.{chrom}.bed")
     json.dump(pol, open(f"{od}/policy.json", "w"))
+    R["jobs"], R["background_depth"] = a.jobs, a.background_depth
 
     # 2. standard Crypt4GH: one key, the CRAM as-is
     t = time.time()
@@ -111,7 +118,7 @@ def main():
     mon = DiskPeak(od)
     mon.start()
     code = (f"import json; from cryptbam.pipeline import encrypt; pol = json.load(open('{od}/policy.json')); "
-            f"encrypt('{cram}', pol, '{od}/cb', log=lambda *a: None, layout='{a.layout}', reference='{ref}', tmpdir='{od}')")
+            f"encrypt('{cram}', pol, '{od}/cb', log=lambda *a: None, layout='{a.layout}', reference='{ref}', tmpdir='{od}', jobs={a.jobs}, background_depth={a.background_depth})")
     sec, rss, _ = timed([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": ROOT})
     mon.stop = True
     mon.join()
@@ -126,7 +133,7 @@ def main():
 
     # 4. leakage / retention over the whole chromosome
     b = pysam.AlignmentFile(cram, reference_filename=ref)
-    used = {chrom} | {c for g in pol["gene_sets"].values() for c, _, _ in read_bed(g["bed"])}
+    used = {chrom}
     atoms = build_atoms({g: s["bed"] for g, s in pol["gene_sets"].items()},
                         [(c, n) for c, n in zip(b.references, b.lengths) if c in used], lambda *x: None)
     universe = [(chrom, 0, R["chrom_bp"])]

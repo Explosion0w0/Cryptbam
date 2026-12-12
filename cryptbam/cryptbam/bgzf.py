@@ -29,6 +29,16 @@ def _one(chunk):
 _POOL = None
 
 
+def _drop_pool():
+    # A forked child inherits the pool object but not its threads: using it would block forever.
+    global _POOL
+    _POOL = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_pool)
+
+
 def compress(data):
     """BGZF blocks of 0xff00 input bytes each (so compressing a prefix that is a whole number
     of blocks, then the rest, gives the same bytes). zlib releases the GIL: large inputs use threads."""

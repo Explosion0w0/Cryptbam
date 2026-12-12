@@ -15,6 +15,7 @@
 | `owner` | 資料擁有者 | 全部，含背景區 | — | — |
 
 * 所有 gene set 都設 K=10。
+* 7 位分析人員各自可讀自己 gene set 的 reads 與真實深度；`cnv_analyst` 只有深度、沒有 reads。因此分析人員能從深度看出自己 gene set 內的 CNV；若要擋住，把該讀者的 `coverage` 拿掉即可（reads 檔不受影響，但要重新加密）。
 * 角色名稱沿用台大 panel 的名稱。
 * 金鑰在執行時才產生，路徑由 `scripts/sim_bench.py` 或 `scripts/real_bench.py --policy sim7` 指定的工作目錄決定，不在 repo 中。
 
